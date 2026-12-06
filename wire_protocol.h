@@ -295,7 +295,7 @@ namespace ResyncReason {
         // The master starts a handshake on any of :
         RR_MASTER_RESET = 0x00,        // master was reset
         RR_SEQ_MISMATCH,               // a sequence number mismatch                          (TransportMaster::sendAndReceiveMessage(): state == MasterState::MS_RECEIVE)
-        RR_SIGN_OF_LIFE_TIMEOUT,       // no sign of life from the slave within the timeout   (TransportMaster::sendAndReceiveMessage()): beginning)
+        RR_SUPERVISOR_TIMEOUT,         // no sign of life from the slave within the timeout   (TransportMaster::sendAndReceiveMessage()): beginning)
         RR_SLAVE_REQUESTS_RESYNC       // S_CTRL_WAIT_SYNC byte received in answer to a poll  (TransportMaster::sendAndReceiveMessage(): state == MasterState::MS_POLL_UNTIL_SLAVE_READY)
     };
 }
