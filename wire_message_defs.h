@@ -39,201 +39,83 @@ Note that, if the program is compiled with this option enabled, hardware buttons
 
 /*
 ===============================================================================
-I2C MASTER–SLAVE DESIGN CONTRACT (Lockstep, Robust, Minimal)
+I2C MASTER–SLAVE APPLICATION MESSAGES
 ===============================================================================
 
 Scope
 -----
-This contract defines the behavioral guarantees and responsibilities between
-an I2C master and a single I2C slave. It is intentionally simple, deterministic,
-and suitable for small MCUs (AVR, ESP32).
+This file defines the APPLICATION layer on top of the wire transport
+(wire_transport_protocol.h): message types, actions and payload structures
+exchanged between the wire master (classic nano) and the wire slave (nano ESP32).
 
-Core Principle
---------------
-WIRE PROTOCOL: STRICT LOCKSTEP REQUEST–RESPONSE.
-Master application interface: buffered, jitter-tolerant
-
-• At most ONE outstanding master request (sent from master tx queue) exists at any time.
-• Each master request results in EXACTLY ONE slave reply (received in master rx queue).
-• The master MUST receive (or timeout) the reply before sending the next request.
-• The slave NEVER sends unsolicited data.
-
-This guarantees:
-• No queue buildup
-• No message reordering
-• No buffer overwrite
-• No flow-control ambiguity
+The transport delivers these messages without interpreting them. Everything
+about their meaning is defined here.
 
 -------------------------------------------------------------------------------
 
-Message Structure
------------------
-All protocol messages (except control messages) have a 4-byte message header:
-    byte
-    ----
-    [0]     Message Type (uint8_t)
-    [1]     Payload Length (uint8_t)
-    [2]     message sequence number
-    [3]     reserved
-
-The message header is followed by
-    [...]   N payload bytes (N >=0; N is fixed by message type):
-    [4+N]   Checksum (XOR over all previous bytes)
-
-Control messages (POLL/BUSY/READY) are ONE BYTE ONLY.
-
--------------------------------------------------------------------------------
-
-Message type Ranges
+Message Type Ranges
 -------------------
 Message type ranges are frozen and MUST NOT overlap.
-See tables below (in code) for individual message types.
+See the MsgType enum below for individual message types.
 
-0x00 – 0x1F : Reserved for internal control (library-only)
+0x00 – 0x1F : Reserved for transport control (wire_transport_protocol.h)
 0x20 – 0x3F : Master → Slave application messages (b2 clear; M_*)
-0x40 - 0x5F : not used
+0x40 – 0x5F : not used
 0x60 – 0x7F : Slave → Master application replies (b2 set; S_*)
-0x80 - 0xFE : not used
+0x80 – 0xFE : not used
 0xFF        : MSG_ERROR (reserved placeholder)
 
 -------------------------------------------------------------------------------
 
-Master Responsibilities
------------------------
-1. The master MAY enqueue outgoing messages locally (optional).
-2. The master SHALL send a new message ONLY when:
-       - No previous message is outstanding
-       - OR the previous transaction ended with a terminal error
-3. If a reply is expected:
-       - Wait at least MIN_CYCLE_TIME
-       - Poll the slave using M_CTRL_POLL
-       - On S_CTRL_READY, read exactly ONE reply message
-4. The master SHALL enforce:
-       - Minimum cycle time
-       - Maximum receive timeout
-       - Retry limits on transmit errors
-5. A message is removed from the TX buffer ONLY AFTER:
-       - The message was successfully sent
-       - OR retries/timeouts are exhausted
+Payloads
+--------
+• The payload size N is FIXED per message type (0 for messages without payload).
+• Payload structures are packed, so their layout is identical on AVR and ESP32.
+• Master → slave payloads must fit MASTER_PAYLOAD_MAX, slave → master payloads
+  must fit SLAVE_PAYLOAD_MAX (checked by static_asserts below).
+• Naming: '_m_' = data flows from wire master to wire slave,
+          '_s_' = data flows from wire slave to wire master.
 
 -------------------------------------------------------------------------------
 
-Slave Responsibilities
-----------------------
-1. The slave SHALL process at most ONE request at a time.
-2. Upon receiving a master message:
-       - Validate checksum and size
-       - Prepare exactly ONE reply message
-3. Until the reply is ready:
-       - Respond to POLL with S_CTRL_BUSY
-4. When the reply is ready:
-       - Respond to POLL with S_CTRL_READY
-       - Send the reply ONCE upon request
-5. After sending the reply:
-       - Return to idle state
-       - Await next master request
-
-The slave MUST NOT:
-• Send unsolicited messages
-• Queue multiple outgoing replies
-• Overwrite a reply before it is sent
-
--------------------------------------------------------------------------------
-
-Buffers and Concurrency
------------------------
-• Wire slave: effective queue depth is THREE (4-slot SPSC buffers).
-• No simultaneous read/write occurs on the same buffer.
-• This design remains SPSC by construction.
-• Memory barriers are used only at publish/consume boundaries.
-
--------------------------------------------------------------------------------
-
-Error Handling
---------------
-• Checksum error → message dropped, no reply published
-• Expected reply message type mismatch → message dropped
-• Message size mismatch → message dropped
-• Timeout → transaction aborted
-• Errors are TERMINAL for the current transaction
-• Recovery is always initiated by the master
+Request / Reply
+---------------
+• Every master message is answered by exactly ONE slave reply (lockstep, see transport).
+• For a given master message type, the expected reply type and length are known in advance.
+• Most master messages are answered with S_MSG_ACK. A *_REQ message is answered with
+  the corresponding S_*_SET message carrying the requested data.
 
 -------------------------------------------------------------------------------
 
 Slave-Initiated Data
 --------------------
-If the slave has data to send:
-• If the reply message is small, it stores it in the reply message payload
-• Otherwise it advertises this in the payload of its NEXT reply:
-  The payload contains the REQUIRED master request message type
-• The master explicitly requests that data in the next transaction
-
-No spontaneous slave transmission is permitted.
-
--------------------------------------------------------------------------------
-
-Message resynchronization
--------------------------
-
-Message transmission over the wire is strictly lockstep.
-The wire protocol contains a message resynchronization mechanism to correct a message desync situation: if for whatever reason
-a reply message is not received in time by the master, the master will time out. If the delayed reply is received after the master
-sent out its next message, this will trigger a message resync cycle.
-
-A message resync cycle is always initiated by the master.
-
-To detect wire message desync, the master will include an incremental sequence number as part of every message header.
-The slave will then copy that sequence number in the message header of its reply.
-Desync is then detected by comparing the sent and received sequence number.
+The slave never transmits on its own. If it has data or a request for the master:
+• If it fits, it is carried in the payload of the next reply (I2C_s_ack:
+  'action' and 'requestMasterMsgType').
+• Otherwise the reply advertises the REQUIRED master message type
+  (requestMasterMsgType, typically a *_REQ type), and the master explicitly
+  requests that data in the next transaction.
 
 -------------------------------------------------------------------------------
 
-Wire messaging library version
-------------------------------
+Compatibility Rules
+-------------------
+These rules are NOT covered by WIRE_TRANSPORT_PROTOCOL_VERSION: application
+changes do not bump the transport version, and are not detected by the resync
+handshake.
 
-It is a prerequisite that wire master and slave are flashed with corresponding (equal) wire message versions.
-To verify that both sides are using the same wire message version, version numbers are exchanged as part of every resync cycle.
-
--------------------------------------------------------------------------------
-
-Design Intent
--------------
-This protocol favors:
-• Determinism over throughput
-• Explicit control over implicit buffering
-• Simplicity over speculative optimization
-
-This contract is NOT intended to support:
-• Multiple outstanding transactions
-• Broadcast or multi-slave arbitration
-• Automatic retransmission of application-level data
-
-===============================================================================
-Global protocol invariants (master + slave)
-===============================================================================
-Strict lockstep on the wire
-- At most one application-level request is in flight at any time.
-- A new request SHALL NOT be sent until the previous request has completed with:
-    - a valid reply, or
-    - a terminal error (timeout or retry exhaustion).
-
-One request -> at most one reply
-- The slave produces at most one reply per valid master request.
-- Replies are never unsolicited.
-- Message resync logic will correct message desync
-
-Slave speaks only when asked
-- The slave transmits data only during a master-initiated read (onRequest()).
-
-Protocol-level determinism
-- For a given request type, the expected reply type and length are known in advance.
+• Message type ids and payload layouts are append-only:
+  never change the id or the payload layout of an existing message type.
+  A changed layout gets a NEW message type id.
+• The receiving application SHALL drop a message with an unknown message type,
+  or with a payload size that does not match the size expected for its type.
+• Build wire master and wire slave from the same version of this file.
 
 ===============================================================================
 */
 
-#ifndef FG_WIRE_PROTOCOL_h
-#define FG_WIRE_PROTOCOL_h
-
+#ifndef FG_WIRE_MESSAGE_DEFS_h
+#define FG_WIRE_MESSAGE_DEFS_h
 
 /*
 ===============================================================================
@@ -242,63 +124,7 @@ Declarations common to the wire master (classic nano) and wire slave (nano ESP32
 */
 
 #include <stdint.h> 
-
-// Packet (message) sizing 
-static constexpr uint8_t HEADER_SIZE = 4;               // message type, message size, message sequence number, spare
-static constexpr uint8_t MASTER_PAYLOAD_MAX = 24;       // max. master payload size
-static constexpr uint8_t SLAVE_PAYLOAD_MAX = 4;         // max. slave payload sizes in bytes 
-
-static_assert(HEADER_SIZE + MASTER_PAYLOAD_MAX + 1 <= 32, "frame exceeds Wire BUFFER_LENGTH");
-static_assert(HEADER_SIZE + SLAVE_PAYLOAD_MAX + 1 <= 32, "frame exceeds Wire BUFFER_LENGTH");
-
-
-// ---- transport layer: frame layout ----
-namespace WireFrame {
-    constexpr uint8_t OFFSET_MSG_TYPE = 0;
-    constexpr uint8_t OFFSET_PAYLOAD_SIZE = 1;
-    constexpr uint8_t OFFSET_SEQ_NUM = 2;
-    constexpr uint8_t OFFSET_MSG_PARAM = 3;
-    // Checksum = XOR of bytes [0 .. HEADER_SIZE + payloadSize - 1], stored at index: HEADER_SIZE + payloadSize}
-}
-
-constexpr uint8_t MSG_PARAM_NONE = 0x00;                  // default value to put in reserved but currently unused message frame header byte
-
-
-// 0x00 - 0x1f RESERVED for CONTROL SIGNALS between master and slave libraries
-// control signals are either 1-BYTE MESSAGES or standard 4-byte wire message frame headers with a checksum (no payload)
-
-namespace WireTransport {
-    enum : uint8_t {
-        NONE = 0x00,
-        M_CTRL_POLL,                        // one-byte master message: "is a slave reply ready to be sent" ?
-
-        // slave reply: one-byte message; ONLY allowed in response to the master polling the slave
-
-        // S_CTRL_WAIT_SYNC is sent ONLY if the slave encounters a version mismatch OR the slave was not yet able to check the master wire version
-        // (1) slave resets: master wire version is unknown
-        // (2) slave received a M_CTRL_MSG_RESYNC message and detects a version mismatch
-        // BUT between every reception of a M_CTRL_MSG_RESYNC message and subsequent transmission of an S_CTRL_MSG_RESYNC message, 
-        // slave sends S_CTRL_BUSY in answer to M_CTRL_POLL messages
-        S_CTRL_APP_LAYER_DOWN,              // slave has not yet reached end of setup()
-        S_CTRL_WAIT_SYNC,                   // slave informs master it is waiting for an M_CTRL_MSG_RESYNC message
-        S_CTRL_BUSY,                        // slave reply is not yet ready
-        S_CTRL_READY,                       // slave reply is ready
-
-        // control MESSAGES (wire frame header, checksum no payload): compare master and slave wire versions and resync master and slave messages (lockstep send / receive)  
-        M_CTRL_MSG_RESYNC = 0x10,           // message sent after reset or lockstep sync error, carries master wire version; no payload
-        S_CTRL_MSG_RESYNC,                  // reply to master resync message 
-    };
-}
-
-namespace ResyncReason {
-    enum : uint8_t {
-        // The master starts a handshake on any of :
-        RR_MASTER_RESET = 0x00,        // master was reset
-        RR_SEQ_MISMATCH,               // a sequence number mismatch                          (TransportMaster::sendAndReceiveMessage(): state == MasterState::MS_RECEIVE)
-        RR_SUPERVISOR_TIMEOUT,         // no sign of life from the slave within the timeout   (TransportMaster::sendAndReceiveMessage()): beginning)
-        RR_SLAVE_REQUESTS_RESYNC       // S_CTRL_WAIT_SYNC byte received in answer to a poll  (TransportMaster::sendAndReceiveMessage(): state == MasterState::MS_POLL_UNTIL_SLAVE_READY)
-    };
-}
+#include "wire_transport_protocol.h"
 
 enum MsgType : uint8_t {
 
