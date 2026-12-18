@@ -50,7 +50,7 @@ the transport protocol version. It is intentionally simple, deterministic,
 and suitable for small MCUs (AVR, ESP32).
 
 The transport carries application messages without interpreting them: it only
-looks at the frame header, the payload length and the checksum. Application
+looks at the frame header, the payload length and the CRC. Application
 message types, actions and payload structures are defined in
 wire_message_defs.h, which builds on this file.
 
@@ -84,9 +84,9 @@ All messages (except one-byte control signals) have a 4-byte header:
 
 The header is followed by
     [...]   N payload bytes (N >= 0; N <= MASTER_PAYLOAD_MAX or SLAVE_PAYLOAD_MAX)
-    [4+N]   Checksum (XOR over all previous bytes)
+    [4+N]   CRC-8 (polynomial 0x07, start value 0x00) over all previous bytes (header + payload)
 
-One-byte control signals (POLL, APP_LAYER_DOWN, WAIT_SYNC, BUSY, READY) have no header and no checksum.
+One-byte control signals (POLL, APP_LAYER_DOWN, WAIT_SYNC, BUSY, READY) have no header and no CRC.
 
 -------------------------------------------------------------------------------
 
@@ -123,7 +123,7 @@ Slave Responsibilities
 ----------------------
 1. The slave SHALL process at most ONE request at a time.
 2. Upon receiving a master message:
-       - Validate frame length and checksum
+       - Validate frame length and CRC
        - Hand the message to the slave application, which prepares exactly ONE reply
 3. While the slave application layer is not yet running:
        - Respond to POLL with S_CTRL_APP_LAYER_DOWN
@@ -154,7 +154,7 @@ Buffers and Concurrency
 
 Error Handling (transport level)
 --------------------------------
-• Checksum error → message dropped, no reply published
+• CRC error → message dropped, no reply published
 • Frame length / payload length byte mismatch → message dropped
 • Expected reply message type mismatch (master) → message dropped
 • Sequence number mismatch (master) → message resync cycle
@@ -241,7 +241,9 @@ Declarations common to the wire master (classic nano) and wire slave (nano ESP32
 
 #include <stdint.h> 
 
-constexpr uint8_t WIRE_TRANSPORT_PROTOCOL_VERSION = 1;     // transport level only (framing, ctrl bytes, handshake); master and slave must match
+// transport level only (framing, ctrl bytes, handshake); master and slave must match
+// version 2: switched from xor sum to crc8 check
+constexpr uint8_t WIRE_TRANSPORT_PROTOCOL_VERSION = 2;         
 
 // Packet (message) sizing 
 static constexpr uint8_t HEADER_SIZE = 4;               // message type, message size, message sequence number, spare
@@ -258,14 +260,14 @@ namespace WireFrame {
     constexpr uint8_t OFFSET_PAYLOAD_SIZE = 1;
     constexpr uint8_t OFFSET_SEQ_NUM = 2;
     constexpr uint8_t OFFSET_MSG_PARAM = 3;
-    // Checksum = XOR of bytes [0 .. HEADER_SIZE + payloadSize - 1], stored at index: HEADER_SIZE + payloadSize}
+    // CRC-8 of bytes [0 .. HEADER_SIZE + payloadSize - 1] (see wireCrc8OfBuffer), stored at index: HEADER_SIZE + payloadSize
 }
 
 constexpr uint8_t MSG_PARAM_NONE = 0x00;                  // default value to put in reserved but currently unused message frame header byte
 
 
 // 0x00 - 0x1f RESERVED for CONTROL SIGNALS between master and slave libraries
-// control signals are either 1-BYTE MESSAGES or standard 4-byte wire message frame headers with a checksum (no payload)
+// control signals are either 1-BYTE MESSAGES or standard 4-byte wire message frame headers with a CRC (no payload)
 
 namespace WireTransport {
     enum : uint8_t {
@@ -284,7 +286,7 @@ namespace WireTransport {
         S_CTRL_BUSY,                        // slave reply is not yet ready
         S_CTRL_READY,                       // slave reply is ready
 
-        // control MESSAGES (wire frame header, checksum no payload): compare master and slave wire versions and resync master and slave messages (lockstep send / receive)  
+        // control MESSAGES (wire frame header, CRC, no payload): compare master and slave wire versions and resync master and slave messages (lockstep send / receive)  
         M_CTRL_MSG_RESYNC = 0x10,           // message sent after reset or lockstep sync error, carries master wire version; no payload
         S_CTRL_MSG_RESYNC,                  // reply to master resync message 
     };
@@ -298,6 +300,55 @@ namespace ResyncReason {
         RR_SUPERVISOR_TIMEOUT,         // no sign of life from the slave within the timeout   (TransportMaster::sendAndReceiveMessage()): beginning)
         RR_SLAVE_REQUESTS_RESYNC       // S_CTRL_WAIT_SYNC byte received in answer to a poll  (TransportMaster::sendAndReceiveMessage(): state == MasterState::MS_POLL_UNTIL_SLAVE_READY)
     };
+}
+
+
+// ========== I2C message payloads: diagnostic messages from master to slave ==========
+
+// transport level counters
+struct __attribute__((packed))  I2C_m_masterSendStats {
+    uint32_t I_stats_tx_sent = 0;                   // info: counts     
+    uint32_t W_stats_tx_retrying = 0;               // warning: count 
+    uint32_t E_stats_tx_wireXmitError = 0;
+    uint32_t E_stats_tx_full = 0;                   // errors: counts
+
+    void inline zeroMembers() { I_stats_tx_sent = W_stats_tx_retrying = E_stats_tx_wireXmitError = E_stats_tx_full = 0; }
+};
+
+struct __attribute__((packed))  I2C_m_masterReceiveStats {
+    uint32_t I_stats_rx_received = 0;
+    uint32_t E_stats_rx_checksum = 0;
+    uint32_t E_stats_rx_timeOut = 0;
+    uint32_t E_stats_rx_typeOrLength = 0;
+    uint32_t E_stats_rx_seqMismatch = 0;
+    uint32_t E_stats_rx_full = 0;
+
+    void inline zeroMembers() { I_stats_rx_received = E_stats_rx_checksum = E_stats_rx_timeOut = E_stats_rx_seqMismatch = E_stats_rx_typeOrLength = E_stats_rx_full = 0; }
+};
+
+static_assert(sizeof(I2C_m_masterSendStats) <= MASTER_PAYLOAD_MAX, "raise MASTER_PAYLOAD_MAX");
+static_assert(sizeof(I2C_m_masterReceiveStats) <= MASTER_PAYLOAD_MAX, "raise MASTER_PAYLOAD_MAX");
+
+
+// Start value of every CRC calculation
+constexpr uint8_t WIRE_CRC8_START_VALUE = 0x00;
+
+// Adds one byte to a running CRC and returns the new CRC. The CRC math lives only here.
+inline uint8_t wireCrc8AddByte(uint8_t runningCrc, uint8_t byteToAdd) {
+    runningCrc ^= byteToAdd;
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+        runningCrc = (runningCrc & 0x80) ? (uint8_t)((runningCrc << 1) ^ 0x07) : (uint8_t)(runningCrc << 1);
+    }
+    return runningCrc;
+}
+
+// Calculates the CRC of a whole buffer in one call
+inline uint8_t wireCrc8OfBuffer(const volatile uint8_t* buffer, uint8_t length) {
+    uint8_t crc = WIRE_CRC8_START_VALUE;
+    for (uint8_t i = 0; i < length; ++i) {
+        crc = wireCrc8AddByte(crc, buffer[i]);
+    }
+    return crc;
 }
 
 #endif

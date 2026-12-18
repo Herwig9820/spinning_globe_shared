@@ -277,33 +277,6 @@ static_assert(sizeof(I2C_m_vertPosSetpoint) <= MASTER_PAYLOAD_MAX, "raise MASTER
 static_assert(sizeof(I2C_m_buttonStates) <= MASTER_PAYLOAD_MAX, "raise MASTER_PAYLOAD_MAX");
 
 
-// ========== I2C message payloads: diagnostic messages from master to slave ==========
-
-// transport level counters
-struct __attribute__((packed))  I2C_m_masterSendStats {
-    uint32_t I_stats_tx_sent = 0;                   // info: counts     
-    uint32_t W_stats_tx_retrying = 0;               // warning: count 
-    uint32_t E_stats_tx_wireXmitError = 0;
-    uint32_t E_stats_tx_full = 0;                   // errors: counts
-
-    void inline zeroMembers() { I_stats_tx_sent = W_stats_tx_retrying = E_stats_tx_wireXmitError = E_stats_tx_full = 0; }
-};
-
-struct __attribute__((packed))  I2C_m_masterReceiveStats {
-    uint32_t I_stats_rx_received = 0;
-    uint32_t E_stats_rx_checksum = 0;
-    uint32_t E_stats_rx_timeOut = 0;
-    uint32_t E_stats_rx_typeMismatch = 0;
-    uint32_t E_stats_rx_seqMismatch = 0;
-    uint32_t E_stats_rx_full = 0;
-
-    void inline zeroMembers() { I_stats_rx_received = E_stats_rx_checksum = E_stats_rx_timeOut = E_stats_rx_seqMismatch = E_stats_rx_typeMismatch = E_stats_rx_full = 0; }
-};
-
-static_assert(sizeof(I2C_m_masterSendStats) <= MASTER_PAYLOAD_MAX, "raise MASTER_PAYLOAD_MAX");
-static_assert(sizeof(I2C_m_masterReceiveStats) <= MASTER_PAYLOAD_MAX, "raise MASTER_PAYLOAD_MAX");
-
-
 // ========== I2C message payloads: messages from slave to master ==========
 
 struct __attribute__((packed)) I2C_s_ack {
